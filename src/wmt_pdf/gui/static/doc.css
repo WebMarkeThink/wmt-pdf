@@ -98,8 +98,10 @@
 .mode svg { width: 16px; height: 16px; }
 .mode[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
 .pager { display: flex; align-items: center; gap: 2px; }
-.canvas-wrap { flex: 1; overflow: auto; background: var(--surface-2); padding: 24px; display: flex; justify-content: center; align-items: flex-start; }
-.page-holder { position: relative; box-shadow: 0 2px 12px rgba(0, 0, 0, .18); background: #fff; }
+/* La pagina si centra con i margini automatici, non con justify-content: più larga della finestra, con il
+   centraggio il lato sinistro uscirebbe dall'area scorrevole e non si vedrebbe più senza ridurre lo zoom. */
+.canvas-wrap { flex: 1; overflow: auto; background: var(--surface-2); padding: 24px; display: flex; align-items: flex-start; }
+.page-holder { position: relative; flex: none; margin: 0 auto; box-shadow: 0 2px 12px rgba(0, 0, 0, .18); background: #fff; }
 .page-holder canvas { display: block; }
 .overlay { position: absolute; inset: 0; }
 .overlay.add { cursor: crosshair; }
@@ -127,6 +129,14 @@
   position: absolute; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%; background: var(--accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent);
 }
+/* Testo nuovo ancora da applicare: si vede dove andrà e si trascina; il punto è l'inizio della prima riga. */
+.marker.add-preview { cursor: move; touch-action: none; }
+.add-text {
+  position: absolute; left: 5px; top: calc(5px - 1.03em); white-space: pre; line-height: 1.25;
+  font-family: Helvetica, Arial, sans-serif; outline: 1px dashed color-mix(in srgb, var(--accent) 60%, transparent);
+  outline-offset: 2px; background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+.add-text:empty { display: none; }
 .doc-tools {
   overflow-y: auto; padding: 18px 16px; border-left: 1px solid var(--border); background: var(--surface);
   display: flex; flex-direction: column; gap: 10px;

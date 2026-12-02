@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,6 +11,10 @@ import pypdfium2 as pdfium
 
 from wmt_pdf.cades import P7mError, P7mResult, looks_like_cms, open_p7m
 from wmt_pdf.i18n import t
+
+# pdfium non regge due thread insieme: chiamato in parallelo va in crash (un'asserzione interna chiude il programma).
+# La riga di comando ha un thread solo; l'interfaccia, che serve più richieste insieme, passa tutto da qui.
+PDFIUM_LOCK = threading.RLock()
 
 
 class CliError(Exception):

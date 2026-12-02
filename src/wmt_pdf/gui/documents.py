@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 import json
 import os
 import shutil
@@ -207,13 +208,24 @@ class DocumentStore:
         return self.server.resolve(doc.versions[doc.index])
 
     def state(self, doc: Document) -> dict:
-        from wmt_pdf.source import load_source
+        import pikepdf
+
+        from wmt_pdf.source import PDFIUM_LOCK, load_source
 
         try:
             source = load_source(self.current(doc))
-            pdf = source.open()
-            pages = len(pdf)
-            pdf.close()
+            # Le pagine con pikepdf: pdfium va usato da un thread alla volta e un comando in corso (un OCR) lo tiene
+            # occupato a lungo; contarle non deve aggiungere quell'attesa. pdfium solo se pikepdf non lo legge.
+            try:
+                with pikepdf.open(io.BytesIO(source.data)) as pdf:
+                    pages = len(pdf.pages)
+            except pikepdf.PasswordError:
+                pages = 0
+            except pikepdf.PdfError:
+                with PDFIUM_LOCK:
+                    pdf = source.open()
+                    pages = len(pdf)
+                    pdf.close()
         except CliError:
             pages = 0
         return {

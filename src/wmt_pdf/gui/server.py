@@ -37,7 +37,7 @@ from wmt_pdf.gui.documents import (
 )
 from wmt_pdf.gui.tools import TOOLS, build_args, catalog
 from wmt_pdf.i18n import t
-from wmt_pdf.source import CliError
+from wmt_pdf.source import PDFIUM_LOCK, CliError
 
 STATIC = Path(__file__).parent / "static"
 MAX_UPLOAD = 500 * 1024 * 1024
@@ -143,7 +143,7 @@ class GuiServer(ThreadingHTTPServer):
     def invoke(self, argv: list[str], env: dict[str, str]) -> tuple[int, str, str]:
         from wmt_pdf.cli import main
 
-        with self.lock:
+        with self.lock, PDFIUM_LOCK:
             # Le password restano nell'ambiente solo per la durata del comando (un comando alla volta).
             for key, value in env.items():
                 os.environ[key] = value
@@ -432,31 +432,41 @@ class Handler(BaseHTTPRequestHandler):
             doc = store.get(doc_id)
             if action == "":
                 return self._json(200, store.state(doc))
-            if action in ("objects", "textobjects"):
-                from wmt_pdf.objects import list_page_objects
-                from wmt_pdf.textedit import list_objects
-
-                query = dict(part.split("=", 1) for part in (urlparse(self.path).query or "").split("&") if "=" in part)
-                page = int(query.get("page", "1"))
-                reader = list_page_objects if action == "objects" else list_objects
-                items = reader(store.current(doc).read_bytes(), page)
-                return self._json(200, [o.__dict__ for o in items])
-            if action == "scanlines":  # «Modifica testo» su una pagina scansionata
-                from wmt_pdf.ocrlayer import scan_lines
-
-                query = dict(part.split("=", 1) for part in (urlparse(self.path).query or "").split("&") if "=" in part)
-                return self._json(200, scan_lines(store.current(doc).read_bytes(), int(query.get("page", "1"))))
-            if action == "scan":  # PDF scansionato: la vista documento propone l'OCR
-                from wmt_pdf.ocrlayer import scan_status
-
-                return self._json(200, scan_status(store.current(doc).read_bytes()))
-            if action == "detect":  # «Prepara modulo»: campi proposti per tutto il documento
-                from wmt_pdf.detect import detect_fields
-
-                return self._json(200, detect_fields(store.current(doc).read_bytes()))
+            query = dict(part.split("=", 1) for part in (urlparse(self.path).query or "").split("&") if "=" in part)
+            reader = self._doc_reader(action, query)
+            if reader is not None:
+                data = store.current(doc).read_bytes()
+                with PDFIUM_LOCK:  # più documenti aperti insieme chiedono queste letture nello stesso momento
+                    result = reader(data)
+                return self._json(200, result)
         except (ValueError, CliError) as exc:
             return self._error(400, str(exc))
         return self._error(404, t("risorsa inesistente"))
+
+    @staticmethod
+    def _doc_reader(action: str, query: dict):
+        """Le letture di un documento che passano da pdfium: una funzione dai byte del PDF al risultato."""
+        if action in ("objects", "textobjects"):
+            from wmt_pdf.objects import list_page_objects
+            from wmt_pdf.textedit import list_objects
+
+            page = int(query.get("page", "1"))
+            reader = list_page_objects if action == "objects" else list_objects
+            return lambda data: [o.__dict__ for o in reader(data, page)]
+        if action == "scanlines":  # «Modifica testo» su una pagina scansionata
+            from wmt_pdf.ocrlayer import scan_lines
+
+            page = int(query.get("page", "1"))
+            return lambda data: scan_lines(data, page)
+        if action == "scan":  # PDF scansionato: la vista documento propone l'OCR
+            from wmt_pdf.ocrlayer import scan_status
+
+            return scan_status
+        if action == "detect":  # «Prepara modulo»: campi proposti per tutto il documento
+            from wmt_pdf.detect import detect_fields
+
+            return detect_fields
+        return None
 
     def _doc_post(self, path: str, request: dict) -> None:
         with self.server.documents.lock:

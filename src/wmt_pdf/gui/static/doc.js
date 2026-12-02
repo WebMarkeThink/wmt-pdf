@@ -59,7 +59,11 @@ export function initDocs(context) {
   $("pop-cancel").addEventListener("click", closePopover);
   $("td-cancel").addEventListener("click", () => $("tool-dialog").close());
   $("td-run").addEventListener("click", runDialogTool);
-  window.addEventListener("resize", closePopover);
+  // Ridimensionando la finestra il riquadro si chiude, ma non un testo nuovo in preparazione: si perderebbe.
+  window.addEventListener("resize", () => {
+    if (adding) keepPopoverInView();
+    else closePopover();
+  });
   renderToolList();
   initFields({ apply, message, updateBar: () => ctx.updateBar(), redraw: () => drawPage(), currentId: () => doc.state?.id });
   initScan({
@@ -176,7 +180,7 @@ async function load(state) {
 
 async function drawPage() {
   if (!doc.pdf) return;
-  closePopover();
+  if (adding?.page !== doc.page) closePopover(); // con lo zoom il testo in preparazione resta
   const run = ++doc.drawRun;
   const previous = doc.task;
   if (previous) {
@@ -227,6 +231,7 @@ async function loadTextBoxes() {
   overlay.innerHTML = "";
   overlay.className = `overlay ${doc.mode}`;
   select(null);
+  restoreAdding();
   if (doc.mode === "add" || doc.mode === "text") return;
   const pointer = doc.mode === "pointer";
   let objects = [];
@@ -401,6 +406,13 @@ export function clearSelection() {
 }
 
 function setMode(mode) {
+  if (mode === doc.mode && adding) return; // di nuovo «Aggiungi testo» mentre se ne scrive uno: niente da cambiare
+  // Testo scritto ma non ancora aggiunto: non si perde cambiando modalità senza volerlo.
+  if (adding && mode !== "add" && $("pop-text").value.trim()
+      && window.confirm(t("Aggiungere alla pagina il testo che hai scritto?"))) {
+    $("pop-apply").click();
+    if (!$("popover").hidden) return; // non applicato (operazione in corso): si resta qui, col testo
+  }
   doc.mode = mode;
   document.querySelectorAll(".mode").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === mode)));
   closePopover();
@@ -481,27 +493,93 @@ async function renderThumbs() {
 
 // --- modifica e aggiunta di testo ---------------------------------------------------------------
 
+// Testo nuovo in preparazione: { page, px, py, marker }. Finché non si applica, un clic altrove sulla pagina o il
+// trascinamento del punto lo spostano senza perdere quello che si è scritto.
+let adding = null;
+
 function onOverlayClick(event) {
   if (doc.mode === "pointer") clearSelection(); // clic fuori dagli oggetti: niente selezionato
   if (doc.mode !== "add" || !doc.viewport) return;
+  if (event.target.closest(".add-preview")) return; // clic (o fine di un trascinamento) sul testo in preparazione
   const rect = $("overlay").getBoundingClientRect();
   const x = event.clientX - rect.left;
   const y = event.clientY - rect.top;
-  const [px, py] = doc.viewport.convertToPdfPoint(x, y);
-  const marker = el("div", { class: "marker" });
-  Object.assign(marker.style, { left: `${x}px`, top: `${y}px` });
+  if (adding && adding.page === doc.page) {
+    placeAdding(x, y);
+    $("pop-text").focus();
+    return;
+  }
+  const marker = el("div", { class: "marker add-preview", title: t("Trascina per spostare il testo") });
+  marker.append(el("span", { class: "add-text" }));
+  marker.addEventListener("pointerdown", dragAdding);
   $("overlay").querySelectorAll(".marker").forEach((m) => m.remove());
   $("overlay").append(marker);
+  const spot = { page: doc.page, px: 0, py: 0, marker };
+  adding = spot;
+  placeAdding(x, y);
   openPopover({
     title: t("Testo da aggiungere"), text: "", extra: true, remove: false,
-    note: t("Il testo inizia dal punto scelto. Va a capo con Invio."),
+    note: t("Il testo inizia dal punto scelto. Va a capo con Invio. Per spostarlo, trascinalo o fai clic altrove sulla pagina."),
     anchor: { left: event.clientX, top: event.clientY },
     onApply: (values) => apply("addtext", {
-      page: doc.page, at: `${px.toFixed(2)},${py.toFixed(2)}`, text: values.text,
+      page: spot.page, at: `${spot.px.toFixed(2)},${spot.py.toFixed(2)}`, text: values.text,
       size: values.size, color: values.color, bold: values.bold,
     }),
-    onClose: () => marker.remove(),
+    onClose: () => {
+      marker.remove();
+      if (adding === spot) adding = null;
+      for (const id of ["pop-text", "pop-size", "pop-color", "pop-bold"]) $(id).oninput = null;
+    },
   });
+  for (const id of ["pop-text", "pop-size", "pop-color", "pop-bold"]) $(id).oninput = previewAdding;
+  previewAdding();
+}
+
+// Il punto in pixel della pagina; si ricorda in punti PDF, così resta giusto anche cambiando lo zoom.
+function placeAdding(x, y) {
+  Object.assign(adding.marker.style, { left: `${x}px`, top: `${y}px` });
+  [adding.px, adding.py] = doc.viewport.convertToPdfPoint(x, y);
+}
+
+function previewAdding() {
+  if (!adding) return;
+  const text = adding.marker.querySelector(".add-text");
+  text.textContent = $("pop-text").value;
+  Object.assign(text.style, {
+    fontSize: `${(Number($("pop-size").value) || 11) * doc.scale}px`, color: $("pop-color").value,
+    fontWeight: $("pop-bold").checked ? "700" : "400",
+  });
+}
+
+// Dopo un nuovo disegno della pagina (zoom): il testo in preparazione torna al suo punto.
+function restoreAdding() {
+  if (!adding || adding.page !== doc.page || doc.mode !== "add" || !doc.viewport) return;
+  $("overlay").append(adding.marker);
+  const [x, y] = doc.viewport.convertToViewportPoint(adding.px, adding.py);
+  Object.assign(adding.marker.style, { left: `${x}px`, top: `${y}px` });
+  previewAdding();
+}
+
+function dragAdding(event) {
+  if (event.button !== 0 || !adding) return;
+  event.preventDefault();
+  const marker = event.currentTarget;
+  const rect = $("overlay").getBoundingClientRect();
+  marker.setPointerCapture(event.pointerId);
+  const move = (e) => {
+    const x = Math.min(Math.max(0, e.clientX - rect.left), rect.width);
+    const y = Math.min(Math.max(0, e.clientY - rect.top), rect.height);
+    if (adding?.marker === marker) placeAdding(x, y);
+  };
+  const end = () => {
+    marker.removeEventListener("pointermove", move);
+    marker.removeEventListener("pointerup", end);
+    marker.removeEventListener("pointercancel", end);
+    $("pop-text").focus();
+  };
+  marker.addEventListener("pointermove", move);
+  marker.addEventListener("pointerup", end);
+  marker.addEventListener("pointercancel", end);
 }
 
 function editObject(obj, box) {
@@ -559,6 +637,10 @@ function openPopover({ title, text, extra, remove, note, anchor, onApply, onDele
       toast(t("Scrivi un testo, oppure usa «Elimina»"));
       return;
     }
+    if (doc.busy) { // un'altra modifica in corso: il riquadro resta aperto, con quello che si è scritto
+      toast(t("Attendi la fine dell'operazione in corso, poi riprova"));
+      return;
+    }
     closePopover();
     onApply(values);
   };
@@ -574,6 +656,15 @@ function openPopover({ title, text, extra, remove, note, anchor, onApply, onDele
     }
   };
   popoverClose = onClose;
+}
+
+// Il riquadro aperto resta dentro la finestra quando questa cambia misura.
+function keepPopoverInView() {
+  const pop = $("popover");
+  if (pop.hidden) return;
+  const left = Math.min(parseFloat(pop.style.left) || 8, window.innerWidth - pop.offsetWidth - 8);
+  const top = Math.min(parseFloat(pop.style.top) || 8, window.innerHeight - pop.offsetHeight - 8);
+  Object.assign(pop.style, { left: `${Math.max(8, left)}px`, top: `${Math.max(8, top)}px` });
 }
 
 function closePopover() {

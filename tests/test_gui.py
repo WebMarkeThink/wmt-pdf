@@ -418,3 +418,41 @@ def test_auto_ocr_setting(server):
     assert status == 200 and values["auto_ocr"] is True
     status, _ = post(server, "/api/settings", {"auto_ocr": "sì"})
     assert status == 400
+
+
+@pytest.mark.parametrize("action", ["textobjects?page=1", "objects?page=1", "scan", "scanlines?page=1", "detect"])
+def test_pdfium_readings_wait_their_turn(server, text_pdf, cache, action):
+    # pdfium usato da due thread insieme manda in crash il programma (tanti documenti aperti di fila):
+    # le letture del server aspettano che chi lo sta usando abbia finito.
+    from wmt_pdf.source import PDFIUM_LOCK
+
+    _, doc = post(server, "/api/doc/open", {"file_id": upload(server, text_pdf)})
+    done = threading.Event()
+    results = []
+
+    def read():
+        results.append(call(server, "GET", f"/api/doc/{doc['id']}/{action}")[0])
+        done.set()
+
+    with PDFIUM_LOCK:
+        threading.Thread(target=read, daemon=True).start()
+        assert not done.wait(0.5)  # pdfium occupato: la lettura aspetta
+    assert done.wait(10) and results == [200]
+
+
+def test_document_state_does_not_wait_for_pdfium(server, text_pdf, cache):
+    # Contare le pagine di un documento non aspetta pdfium occupato da un altro thread.
+    from wmt_pdf.source import PDFIUM_LOCK
+
+    file_id = upload(server, text_pdf)
+    done = threading.Event()
+    results = []
+
+    def open_doc():
+        results.append(post(server, "/api/doc/open", {"file_id": file_id}))
+        done.set()
+
+    with PDFIUM_LOCK:
+        threading.Thread(target=open_doc, daemon=True).start()
+        assert done.wait(10)
+    assert results[0][0] == 200 and results[0][1]["pages"] == 3
