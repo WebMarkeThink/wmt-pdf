@@ -267,7 +267,8 @@ def test_desktop_paths_must_be_chosen(server, tmp_path, text_pdf, cache):
     server.desktop = True
     status, body = post(server, "/api/doc/open", {"path": str(text_pdf)})
     assert status == 400 and "non scelto" in body["error"]
-    status, body = post(server, "/api/doc/open", {"path": r"\\127.0.0.9\share\a.pdf"})
+    # Con le barre normali è un percorso di rete su ogni sistema (con le rovesciate lo è solo su Windows).
+    status, body = post(server, "/api/doc/open", {"path": "//127.0.0.9/share/a.pdf"})
     assert status == 400 and "rete" in body["error"]
     secret = tmp_path / "segreto.txt"
     secret.write_text("x", encoding="utf-8")
