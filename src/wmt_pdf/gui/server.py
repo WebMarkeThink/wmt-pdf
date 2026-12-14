@@ -56,6 +56,9 @@ class GuiServer(ThreadingHTTPServer):
     def __init__(self, address, workdir: Path):
         super().__init__(address, Handler)
         self.token = secrets.token_urlsafe(24)
+        # Il canale dei secondi avvii (doppio clic su un file) ha un segreto suo, che la pagina non vede: apre anche
+        # file in rete, quindi solo chi li ha scelti, cioè il sistema per un doppio clic, deve poterlo usare.
+        self.instance_token = secrets.token_urlsafe(24)
         self.workdir = workdir
         self.files: dict[str, Path] = {}
         self.uploaded = 0
@@ -84,7 +87,8 @@ class GuiServer(ThreadingHTTPServer):
             action = None
             if raw is not None:
                 try:
-                    path = check_local_path(raw, for_open=True)  # prima i controlli, poi l'elenco dei permessi
+                    # Doppio clic su un file, anche su un NAS: scelto dall'utente, quindi la rete va bene.
+                    path = check_local_path(raw, for_open=True, network_ok=True)
                     with self.documents.lock:
                         self.documents.allow(str(path))  # scelto da chi ha fatto doppio clic sul file
                         action = {"open_doc": self.documents.open_path(str(path)).id}
@@ -179,6 +183,13 @@ def _safe_name(name: str) -> str:
     return base[:150] or "file"
 
 
+def save_name(name) -> str:
+    """Il nome proposto da «Salva con nome»: solo il nome del file. Lo decide la pagina, e con una cartella dentro
+    (es. \\\\server\\cartella\\x.pdf) la finestra partirebbe da un percorso di rete che l'utente non ha scelto."""
+    base = _safe_name(str(name or ""))
+    return "documento.pdf" if base == "file" else base
+
+
 def update_status(now: bool = False) -> dict:
     """Per l'interfaccia: c'è una versione nuova? Rispetta l'impostazione e WPDF_NO_UPDATE_CHECK.
 
@@ -254,6 +265,11 @@ class Handler(BaseHTTPRequestHandler):
         """Contro il DNS rebinding: si risponde solo a chi chiama 127.0.0.1 o localhost su questa porta."""
         port = self.server.server_address[1]
         return self.headers.get("Host", "") in (f"127.0.0.1:{port}", f"localhost:{port}")
+
+    def _instance_authorized(self) -> bool:
+        """Un secondo avvio di wmt-pdf: il segreto di istanza.json, mai il token della pagina, e nessuna pagina web."""
+        token = self.headers.get("X-Wpdf-Instance", "")
+        return not self.headers.get("Origin") and secrets.compare_digest(token, self.server.instance_token)
 
     def _authorized(self) -> bool:
         if not secrets.compare_digest(self.headers.get("X-Wpdf-Token", ""), self.server.token):
@@ -349,7 +365,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._local_host():
             return self._error(403, t("host non ammesso"))
         path = urlparse(self.path).path
-        if not self._authorized():
+        if not (self._instance_authorized() if path == "/api/external" else self._authorized()):
             return self._error(403, t("accesso negato"))
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -537,7 +553,7 @@ def serve(workdir: Path, port: int = 0, open_window: bool = True, initial: str |
     url = f"http://127.0.0.1:{server.server_address[1]}/"
     if initial:
         try:
-            path = check_local_path(initial, for_open=True)  # prima i controlli, poi l'elenco dei permessi
+            path = check_local_path(initial, for_open=True, network_ok=True)  # il file con cui si è avviato
             with server.documents.lock:
                 server.documents.allow(str(path))  # scelto da chi ha avviato il programma
                 url += f"?doc={server.documents.open_path(str(path)).id}"
@@ -558,7 +574,7 @@ def serve(workdir: Path, port: int = 0, open_window: bool = True, initial: str |
                                                js_api=api)
                 api.attach_window(window)
                 server.desktop_api = api
-                instance.register(server.server_address[1], server.token)  # un secondo avvio passa qui il file
+                instance.register(server.server_address[1], server.instance_token)  # un secondo avvio passa qui il file
                 instance.release_startup()  # finestra pronta: gli avvii in attesa possono passarle i file
                 try:
                     webview.start()
@@ -637,7 +653,7 @@ class DesktopApi:
     def save_dialog(self, name: str):
         import webview
 
-        result = self._window.create_file_dialog(webview.FileDialog.SAVE, save_filename=str(name or "documento.pdf"),
+        result = self._window.create_file_dialog(webview.FileDialog.SAVE, save_filename=save_name(name),
                                                 file_types=("Documenti PDF (*.pdf)",))
         if not result:
             return None

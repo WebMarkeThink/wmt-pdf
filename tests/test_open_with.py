@@ -39,10 +39,11 @@ class FakeApi:
         return self.actions[-1]
 
 
-def post_external(srv, body):
+def post_external(srv, body, headers=None):
+    headers = headers or {"X-Wpdf-Instance": srv.instance_token}
     req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}/api/external",
                                  data=json.dumps(body).encode(), method="POST",
-                                 headers={"X-Wpdf-Token": srv.token, "Content-Type": "application/json"})
+                                 headers={**headers, "Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req) as resp:
             return resp.status
@@ -81,10 +82,19 @@ def test_external_only_in_the_native_window(server, text_pdf):
     assert post_external(server, {"path": 42}) == 400
 
 
+def test_external_refuses_the_page_token(server, text_pdf):
+    # Il canale dei secondi avvii apre anche file in rete: la pagina, che ha solo il suo token, non può usarlo.
+    server.desktop, server.desktop_api = True, FakeApi()
+    assert post_external(server, {"path": str(text_pdf)}, {"X-Wpdf-Token": server.token}) == 403
+    assert post_external(server, {"path": str(text_pdf)}, {"X-Wpdf-Instance": server.token}) == 403
+    origin = {"X-Wpdf-Instance": server.instance_token, "Origin": f"http://127.0.0.1:{server.server_address[1]}"}
+    assert post_external(server, {"path": str(text_pdf)}, origin) == 403  # da una pagina web: mai
+
+
 def test_forward_to_running_instance(server, text_pdf):
     server.desktop, server.desktop_api = True, FakeApi()
     assert not instance.forward(str(text_pdf))  # nessuna istanza registrata
-    instance.register(server.server_address[1], server.token)
+    instance.register(server.server_address[1], server.instance_token)
     assert instance.forward(str(text_pdf))
     assert "open_doc" in server.desktop_api.wait()
     instance.unregister(server.server_address[1] + 1)  # di un'altra istanza: resta
@@ -180,3 +190,66 @@ def test_bring_front_keeps_maximized_window():
     api._minimized = True
     api._bring_front()
     assert "restore" in api._window.calls
+
+
+def test_network_path_chosen_by_the_user(monkeypatch, tmp_path):
+    # Un PDF su un NAS scelto con «Apri» o con un doppio clic si apre; uno indicato da altri no, e senza toccare
+    # la rete prima di saperlo (su Windows aprire \\server\... invia le credenziali).
+    from pathlib import Path
+
+    from wmt_pdf.gui import documents
+    from wmt_pdf.gui.documents import DocumentStore, check_local_path
+
+    monkeypatch.setenv("WPDF_CACHE_DIR", str(tmp_path))
+    raw = "//nas/archivio/contratto.pdf"
+    touched = []
+    monkeypatch.setattr(Path, "resolve", lambda self, *a, **k: touched.append(str(self)) or self)
+    monkeypatch.setattr(Path, "is_file", lambda self: touched.append(str(self)) or False)
+
+    store = DocumentStore(server=None)
+    with pytest.raises(ValueError, match="rete"):
+        store.open_path(raw)
+    assert not [p for p in touched if "nas" in p]  # rifiutato prima di contattare il NAS
+
+    store.allow(raw)  # scelto nella finestra «Apri»
+    with pytest.raises(ValueError, match="non trovato"):  # ora si cerca il file: qui non c'è
+        store.open_path(raw)
+    assert check_local_path(raw, for_open=False, network_ok=True)
+    documents.remember(Path(raw))
+    assert [r["path"] for r in documents.recent()] == [str(Path(raw))]  # tra i recenti anche senza controllarlo
+
+
+@pytest.mark.parametrize("raw", [
+    "\\??\\UNC\\server\\cartella\\x.pdf", "\\\\?\\UNC\\server\\cartella\\x.pdf",
+    "\\\\.\\UNC\\server\\cartella\\x.pdf", "//?/UNC/server/cartella/x.pdf",
+    "cartella\\x.pdf", "\\cartella\\x.pdf",
+])
+def test_special_windows_paths_refused_before_any_access(raw, monkeypatch, tmp_path):
+    # Forme speciali di Windows o incomplete: rifiutate senza toccare disco o rete, anche prima dei permessi.
+    import sys
+    from pathlib import Path
+
+    from wmt_pdf.gui.documents import DocumentStore
+
+    if sys.platform != "win32":
+        pytest.skip("forme di percorso di Windows")
+    monkeypatch.setenv("WPDF_CACHE_DIR", str(tmp_path))
+    touched = []
+    monkeypatch.setattr(Path, "resolve", lambda self, *a, **k: touched.append(str(self)) or self)
+    monkeypatch.setattr(Path, "is_file", lambda self: touched.append(str(self)) or False)
+    store = DocumentStore(server=None)
+    with pytest.raises(ValueError):
+        store.open_path(raw)
+    with pytest.raises(ValueError):
+        store.allow(raw)
+    assert not [p for p in touched if "server" in p or "cartella" in p]
+
+
+@pytest.mark.parametrize(("name", "expected"), [
+    ("contratto.pdf", "contratto.pdf"), ("\\\\server\\cartella\\x.pdf", "x.pdf"), ("//server/c/x.pdf", "x.pdf"),
+    ("C:\\Windows\\x.pdf", "x.pdf"), ("", "documento.pdf"), (None, "documento.pdf"),
+])
+def test_save_dialog_name_has_no_folder(name, expected):
+    from wmt_pdf.gui.server import save_name
+
+    assert save_name(name) == expected

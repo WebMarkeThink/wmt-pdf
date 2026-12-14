@@ -6,6 +6,7 @@ import datetime as dt
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -93,7 +94,9 @@ def recent() -> list[dict]:
     result = []
     for item in items if isinstance(items, list) else []:
         path = Path(str(item.get("path", "")))
-        if path.is_file():  # i file spostati o cancellati spariscono dall'elenco
+        # I file spostati o cancellati spariscono dall'elenco. Quelli in rete restano senza controllarli: un NAS
+        # spento farebbe aspettare l'elenco a ogni apertura.
+        if _is_network(str(path)) or path.is_file():
             result.append({"path": str(path), "name": path.name, "opened": item.get("opened")})
     return result[:MAX_RECENT]
 
@@ -133,12 +136,41 @@ def _is_network(text: str) -> bool:
     return False
 
 
-def check_local_path(raw_path: str, for_open: bool) -> Path:
-    """Solo percorsi locali assoluti; niente percorsi di rete (su Windows aprirli invia le credenziali)."""
+def _plain(text: str) -> str:
+    """Il percorso, se ha una delle forme che dà una finestra «Apri» (C:\\… o \\\\server\\cartella\\… su Windows,
+    /… altrove); altrimenti ValueError, senza toccare il disco. Le forme speciali di Windows (\\\\?\\, \\\\.\\,
+    \\??\\) passano dal sistema senza i suoi controlli e possono portare in rete: mai."""
+    if sys.platform != "win32":
+        if not text.startswith("/"):
+            raise ValueError(t("percorso non valido"))
+        return text
+    text = text.replace("/", "\\")
+    if text.startswith("\\\\"):
+        server, _, rest = text[2:].partition("\\")
+        share = rest.partition("\\")[0]
+        if server and share and server not in ("?", "."):
+            return text
+    elif re.match(r"[A-Za-z]:\\", text):
+        return text
+    raise ValueError(t("percorso non valido"))
+
+
+def _path_key(raw_path) -> str:
+    """Chiave per confrontare due percorsi. In rete senza resolve(): seguirebbe il percorso, quindi contatterebbe il
+    server prima di sapere se l'utente l'ha scelto."""
+    text = _plain(str(raw_path or ""))
+    if _is_network(text):
+        return os.path.normcase(os.path.normpath(text))
+    return os.path.normcase(str(Path(text).resolve()))
+
+
+def check_local_path(raw_path: str, for_open: bool, network_ok: bool = False) -> Path:
+    """Percorsi assoluti. Quelli di rete (NAS, cartelle condivise) solo se scelti dall'utente (`network_ok`): su
+    Windows aprirli invia le credenziali al server, che quindi deve essere quello voluto, non uno indicato da altri."""
     text = str(raw_path or "")
-    if not text or _is_network(text):
+    if not text or (_is_network(text) and not network_ok):
         raise ValueError(t("percorsi di rete non ammessi"))
-    path = Path(text)
+    path = Path(_plain(text))
     if not path.is_absolute():
         raise ValueError(t("percorso non valido"))
     if for_open:
@@ -159,11 +191,19 @@ class DocumentStore:
         self.allowed: set[str] = set()
 
     def allow(self, path: str) -> None:
-        self.allowed.add(str(Path(path).resolve()).casefold())
+        self.allowed.add(_path_key(path))
 
-    def _is_allowed(self, path: Path) -> bool:
-        key = str(path.resolve()).casefold()
-        return key in self.allowed or any(str(Path(r["path"]).resolve()).casefold() == key for r in recent())
+    def _is_allowed(self, path) -> bool:
+        key = _path_key(path)  # ValueError per un percorso di forma non ammessa: prima di toccare il disco
+        if key in self.allowed:
+            return True
+        for item in recent():
+            try:
+                if _path_key(item["path"]) == key:
+                    return True
+            except ValueError:
+                continue  # voce dei recenti scritta a mano o da una versione vecchia
+        return False
 
     def get(self, doc_id: str) -> Document:
         doc = self.docs.get(doc_id) if isinstance(doc_id, str) else None
@@ -178,8 +218,9 @@ class DocumentStore:
         return doc
 
     def open_path(self, raw_path: str) -> Document:
-        path = check_local_path(raw_path, for_open=True)
-        if not self._is_allowed(path):
+        chosen = self._is_allowed(raw_path)  # prima di toccare il disco, o la rete
+        path = check_local_path(raw_path, for_open=True, network_ok=chosen)
+        if not chosen:
             raise ValueError(t("file non scelto dalla finestra «Apri» né tra i recenti"))
         with path.open("rb") as f:
             head = f.read(1024)
@@ -260,8 +301,9 @@ class DocumentStore:
 
     def save(self, doc: Document, raw_path: str | None) -> Path:
         if raw_path:
-            target = check_local_path(raw_path, for_open=False)
-            if not self._is_allowed(target):
+            chosen = self._is_allowed(raw_path)
+            target = check_local_path(raw_path, for_open=False, network_ok=chosen)
+            if not chosen:
                 raise ValueError(t("percorso non scelto dalla finestra «Salva con nome»"))
             if target.suffix.lower() != ".pdf":
                 target = target.with_name(target.name + ".pdf")

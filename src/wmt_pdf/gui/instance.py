@@ -1,7 +1,7 @@
 """Una sola finestra di wmt-pdf: un secondo avvio (es. doppio clic su un altro PDF) passa il file a quella aperta.
 
-L'istanza aperta scrive porta, token della sessione e pid in istanza.json, nella cache dell'utente (solo lui la
-legge, e il token è quello che la pagina usa già). Il secondo avvio lo legge, chiede all'istanza di aprire il file con
+L'istanza aperta scrive porta, un segreto suo e pid in istanza.json, nella cache dell'utente (solo lui la legge).
+Il segreto non è il token della pagina: questo canale apre anche file in rete, e la pagina non deve poterlo usare. Il secondo avvio lo legge, chiede all'istanza di aprire il file con
 POST /api/external e chiude; se l'istanza non c'è più (file rimasto da una chiusura brusca) parte normalmente.
 
 Più file aperti insieme (selezione multipla + Invio) fanno partire più processi nello stesso istante: il primo prende
@@ -96,7 +96,7 @@ def forward(path: str | None, timeout: float = 5.0) -> bool:
     # abspath, non resolve: nessun accesso al disco (o alla rete) prima dei controlli dell'istanza.
     body = json.dumps({"path": os.path.abspath(path) if path else None}).encode("utf-8")
     request = urllib.request.Request(f"http://127.0.0.1:{port}/api/external", data=body, method="POST",
-                                     headers={"X-Wpdf-Token": token, "Content-Type": "application/json"})
+                                     headers={"X-Wpdf-Instance": token, "Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.status in (200, 202)
